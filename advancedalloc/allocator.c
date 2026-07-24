@@ -1,0 +1,778 @@
+/*
+ * allocator.c — the allocator implementation.
+ *
+ * Interface, shared constants and struct layouts live in allocator.h.
+ * The test harness lives in tests.c; the LD_PRELOAD shim in preload.c.
+ */
+
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <assert.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "allocator.h"
+
+/* Segregated free lists, one head per size class. Private to the allocator. */
+static struct block* free_lists[NUM_CLASSES];
+
+/* Definition of the region chain declared extern in allocator.h. */
+struct region *regions = NULL;
+
+size_t size_class(size_t n);
+
+size_t report_leaks(void);
+
+/*
+ * align16(n) — round n UP to the next multiple of 16.
+ *
+ * Bit trick: adding 15 pushes past the current 16-boundary (unless already on
+ * one), then masking off the low 4 bits (& ~15) snaps back down to the boundary
+ * — net effect is a round-up. The mask is made size_t-wide so it clears the low
+ * bits across the full 64-bit value, not just an int's worth.
+ */
+static size_t align16(size_t n) {
+  return (n + 15) & (size_t)~15;
+}
+
+void fl_insert(struct block* b) {
+  size_t c = size_class(b->size);
+  struct block* head = free_lists[c];
+  b->next_free = head;
+  b->prev_free = NULL;
+  if (head) {
+    head->prev_free =b;
+  }
+  free_lists[c] = b;
+}
+
+void fl_remove(struct block* b) {
+  if (b->prev_free) {
+    b->prev_free->next_free = b->next_free;
+  }
+  else {
+    free_lists[size_class(b->size)] = b->next_free;
+  }
+  if (b->next_free) {
+    b->next_free->prev_free = b->prev_free;
+  }
+  b->next_free = NULL;
+  b->prev_free = NULL;
+}
+
+void* my_malloc(size_t size);
+void my_free(void* ptr);
+void set_footer(struct block* b);
+
+int canary_check(struct block* block);
+
+
+/*
+ * new_region(min_bytes) — obtain a fresh mmap-backed segment from the OS and
+ * format it as a self-contained mini-heap (one big free block).
+ *
+ * This is the SINGLE chokepoint for mmap: mm_init (to create the first region)
+ * and my_malloc (to grow when nothing fits) both go through here, so every
+ * OS-level detail — page rounding, the MAP_FAILED check, header layout, and
+ * linking into the `regions` chain — lives in exactly one place.
+ *
+ * Sizing folds three concerns together:
+ *   needed = REGION_HEADER_SIZE + HEADER_SIZE + align16(min_bytes)
+ *            \_ region header _/  \_ block hdr _/  \_ payload we must fit _/
+ * then floored at DEFAULT_REGION_SIZE (one mmap serves many future mallocs,
+ * amortizing the syscall) and rounded UP to a whole page (mmap deals in pages;
+ * matching region->size to the real mapping lets munmap reclaim it exactly).
+ *
+ * Returns NULL on failure — translating mmap's MAP_FAILED sentinel into the
+ * allocator's own NULL convention so nothing downstream has to know about mmap.
+ */
+struct region *new_region(size_t min_bytes) {
+
+  size_t needed = REGION_HEADER_SIZE + HEADER_SIZE + FOOTER_SIZE + ((min_bytes + 15) & ~(15));
+  size_t size = needed > DEFAULT_REGION_SIZE ? needed: DEFAULT_REGION_SIZE;
+  size_t page = (size_t) sysconf(_SC_PAGESIZE);
+  size = (size + page -1) & ~(page -1);              /* round up to a whole page */
+
+  void *p = mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) {
+    return NULL;
+  }
+
+  /* The region header sits at the base of the mapping; `size` records the FULL
+   * mapping length (header included) so munmap can hand it all back later. */
+  struct region *region = (struct region *)p;
+  memset(region, 0, sizeof(struct region));
+  region->size = size;
+
+  /* Everything after the region header is one big free block — a fresh region
+   * starts life exactly like the original single heap did at mm_init. next is
+   * NULL, which is what stops forward-coalescing from crossing into another
+   * region (the boundary-safety property). */
+  struct block* block = (struct block*)((char*)p + REGION_HEADER_SIZE);
+  memset(block, 0, sizeof(struct block));
+
+  block->size = size - REGION_HEADER_SIZE;
+  set_footer(block);
+
+  block->is_free = 1;
+  block->next = NULL;
+  
+  fl_insert(block);
+  /* Prepend into the regions chain (O(1); order doesn't matter for correctness). */
+  region->next = regions;
+  regions = region;
+
+  return region;
+}
+
+/*
+ * mm_init() — reset the allocator to a clean, freshly-initialized state.
+ *
+ * Two jobs:
+ *   1. TEARDOWN: munmap every region in the chain, handing all memory back to
+ *      the OS. This is what keeps the test suite isolated — each test calls
+ *      mm_init(), so without reclamation regions would leak and pile up across
+ *      tests. The loop saves ->next BEFORE the munmap, because that pointer
+ *      lives inside the very mapping being unmapped (read-after-free otherwise).
+ *   2. FRESH START (eager model): create the first region immediately via
+ *      new_region(0), so after mm_init the heap is always "one region holding
+ *      one big free block" — the direct analog of the old single-heap starting
+ *      state, and never an empty chain the rest of the allocator must special-case.
+ *
+ * The `regions = NULL` between the two is load-bearing, not cleanup: new_region
+ * reads `regions` to prepend the fresh region, so if we didn't null it first it
+ * would link onto the just-freed chain.
+ */
+void mm_init(void) {
+
+  struct region* curr = regions;
+  while (curr) {
+    struct region* next_region = curr->next;
+    munmap(curr, curr->size);
+    curr = next_region;
+  }
+  
+  regions = NULL;
+  for (int i = 0; i < NUM_CLASSES; i++) {
+    free_lists[i] = NULL;
+  }
+  regions = new_region(0);
+  
+}
+
+
+/*
+ * my_malloc(size) — hand the caller `size` usable PAYLOAD bytes.
+ *
+ * Watch the two different "size"s in play, they do NOT mean the same thing:
+ *   - the `size` PARAMETER is payload-only. The caller is asking for `size`
+ *     usable bytes and knows nothing about the header (it's private metadata),
+ *     so this number never includes the header.
+ *   - the `size` FIELD (block->size) is TOTAL: header + payload.
+ *
+ * The allocator's job is to translate a payload request into a total block
+ * size by adding the header. That's why every time the PARAMETER `size`
+ * appears below, it's paired with `+ sizeof(struct block)`:
+ *
+ *     total = sizeof(struct block) + size
+ *               \__ header __/        \__ payload (the parameter) __/
+ */
+/*
+void* my_malloc(size_t size) {
+  size = align16(size);
+  struct block* curr = NULL;
+  struct region* region = regions;
+  while (region) {
+    struct block* curr_block = (struct block*)((char*)region + REGION_HEADER_SIZE);
+    while (curr_block) {
+      if (curr_block->size >= size + HEADER_SIZE && curr_block->is_free) {
+        curr = curr_block;
+        break;
+      }
+    curr_block = curr_block->next;
+    }
+  if (curr) {
+    break;
+  }
+  region = region->next;
+  } 
+    struct region* new_reg = new_region(size);
+    if (!new_reg) {
+      return NULL;
+    }
+    curr = (struct block*)((char*)new_reg + REGION_HEADER_SIZE);
+  }
+  
+  size_t old_size = curr->size;
+  struct block* old_next = curr->next;
+  struct block* block= curr;
+
+  block->is_free = 0;
+
+
+  if (curr->size <= size + 2 * HEADER_SIZE + MIN_BLOCK_SIZE) {
+    block->size = curr->size;
+    curr = old_next;
+  }
+  else {
+    block->size = size + HEADER_SIZE;
+    curr = (struct block*)((char*) block + block->size);
+    curr->is_free = 1;
+    curr->size = old_size - (block->size);
+    curr->next = old_next;
+  }
+
+
+  block->next = curr;
+
+  return (char*) block + HEADER_SIZE;
+}*/
+
+void* my_malloc(size_t size) {
+  
+  struct block* final = NULL;
+
+  
+#ifdef DEBUG_CANARY
+  size_t req_size = size; 
+  size += CANARY_SIZE;
+#endif
+
+  size += FOOTER_SIZE;
+
+  size = align16(size);
+  for (int i = size_class(size + HEADER_SIZE); i < NUM_CLASSES; i++) {
+    struct block* curr = free_lists[i];
+    while (curr) {
+      if (curr->size >= size + HEADER_SIZE) {
+        final = curr;
+        break;
+      }
+      curr = curr->next_free;
+    }
+    
+    if (curr) {
+      break;
+    }
+  }
+  
+  if (!final) {
+    struct region* reg = new_region(size);
+    if (!reg) {
+      return NULL;
+    }
+    final = (struct block*)((char*)reg + REGION_HEADER_SIZE);
+  }
+  final->is_free = 0;
+  fl_remove(final);
+  //found a free block that can accomodate our space proceed as we did in the previous iteration of my_malloc
+
+  if (final->size > 2 * HEADER_SIZE + size + MIN_BLOCK_SIZE + FOOTER_SIZE) {
+    struct block* new_next = (struct block*)((char*)final + size + HEADER_SIZE);
+    size_t old_size = final->size;
+    struct block* old_next = final->next;
+    final->size = size + HEADER_SIZE;
+    final->next = new_next;
+    
+    new_next->size = old_size - size - HEADER_SIZE;
+    set_footer(new_next);
+    
+    new_next->next = old_next;
+    new_next->is_free =1;
+    fl_insert(new_next);
+  }
+  set_footer(final);
+
+#ifdef DEBUG_CANARY
+  /* Record the raw request and stamp the canary just past the caller's bytes.
+   * The block was sized with an extra CANARY_SIZE reserved up front, so the
+   * canary always fits inside the payload capacity (with maybe a little slack). */
+  final->req_size = req_size;
+  uint64_t canary = CANARY;
+  memcpy((char*)final + (HEADER_SIZE + final->req_size), &canary, CANARY_SIZE);
+#endif
+
+#ifdef DEBUG_LEAK
+  final->alloc_site = __builtin_return_address(0);
+#endif
+  
+  return (char*)final + HEADER_SIZE;
+  
+}
+
+/*
+ * my_calloc(n, size) — allocate space for n elements of `size` bytes, ZEROED.
+ *
+ * The zeroing (the memset) is the whole point vs. my_malloc: it delivers a clean
+ * slate and, crucially, avoids leaking a previous allocation's stale bytes to the
+ * caller.
+ *
+ * The other job is the OVERFLOW GUARD: `n * size` can wrap around size_t and
+ * produce a small total, which would under-allocate while the caller thinks the
+ * buffer is huge — a classic heap-overflow vulnerability. We detect the wrap with
+ * `total / n != size` (if dividing back doesn't recover `size`, the multiply
+ * overflowed), guarding `n != 0` first to avoid a divide-by-zero.
+ */
+void* my_calloc(size_t n, size_t size) {
+  size_t total = n * size;
+  if (n != 0 && (total / n != size)) {
+    return NULL;
+  }
+  /* my_malloc already rounds/aligns; no align16 needed here. */
+  void* ptr = my_malloc(total);
+  if (!ptr) {
+    return NULL;   /* propagate OOM without touching memory */
+  }
+  memset(ptr, 0, total);
+
+  return ptr;
+}
+
+/*
+ * my_realloc(ptr, size) — resize an allocation while PRESERVING its contents.
+ *
+ * Preserving the data is the whole reason realloc exists (otherwise the caller
+ * would just malloc+free). It folds four cases into one function:
+ *   1. ptr == NULL          -> behaves like my_malloc(size).
+ *   2. size == 0            -> behaves like my_free(ptr), returns NULL.
+ *   3. fits in current block-> return ptr unchanged (no move, no copy).
+ *   4. must grow            -> allocate new, copy old payload, free old, return new.
+ *
+ * Case 4's ORDER is load-bearing: allocate BEFORE freeing so the old data stays
+ * intact to copy, and so a failed allocation can return NULL while leaving the
+ * original block valid (the realloc contract). Freeing first would let my_malloc
+ * stamp a new header over the old payload before we could copy it.
+ */
+void* my_realloc(void *ptr, size_t size) {
+  /* Case 1: nothing to preserve -> just allocate. */
+  if (!ptr) {
+    return my_malloc(size);
+  }
+  /* Recover the header to learn the block's size (mirror of my_malloc's return). */
+  struct block* block = (struct block*)((char*) ptr - HEADER_SIZE);
+  /* Overflow check BEFORE we resize or copy: a clobbered rear canary means the
+   * caller wrote past their buffer. `found` is read only for the diagnostic; the
+   * pass/fail decision is canary_check's. */
+#ifdef DEBUG_CANARY
+  uint64_t found;
+  memcpy(&found, (char*)block + HEADER_SIZE + block->req_size, CANARY_SIZE);
+  if (canary_check(block)) {
+    fprintf(stderr, "CANARY CORRUPTED: buffer overflow past %p (req_size %zu): "
+            "expected %016llx, found %016llx\n", ptr, block->req_size, 
+            (unsigned long long) CANARY, (unsigned long long) found);
+    abort();
+  }
+#endif
+
+
+  /* Case 2: nothing to keep -> free and report "no allocation". */
+  if (size == 0) {
+    my_free(ptr);
+    return NULL;
+  }
+  /* Case 3: request already fits the block's payload capacity -> resize in place.
+   * With canaries the usable room is capacity MINUS CANARY_SIZE (the canary must
+   * still sit after the new data), and we must RELOCATE the canary to the new end
+   * and update req_size — otherwise the caller's larger write would clobber the
+   * canary still parked at the old offset (exactly the bug the canary once caught). */
+#ifdef DEBUG_CANARY
+  if (size <= block->size - HEADER_SIZE - CANARY_SIZE - FOOTER_SIZE) {
+    block->req_size = size;
+    uint64_t c = CANARY;
+    memcpy((char*)block + block->req_size + HEADER_SIZE, &c, CANARY_SIZE);
+    return ptr;
+  }
+#else
+  if (size <= block->size- HEADER_SIZE - FOOTER_SIZE) {
+    return ptr;
+  }
+#endif
+  /* Case 4: grow. Allocate first (keeps old data alive), then copy, then free. */
+  void *new_block = my_malloc(size);
+  if (!new_block) {
+    return NULL;   /* on failure the original block is left untouched */
+  }
+  /* Copy the OLD payload (block->size - HEADER_SIZE bytes). Safe here because a
+   * grow means the new block is larger than the old payload. */
+#ifdef DEBUG_CANARY
+  size_t n = block->req_size;
+#else
+  size_t n = block->size - HEADER_SIZE - FOOTER_SIZE;
+#endif
+  memcpy(new_block, ptr, n);
+  my_free(ptr);
+  return new_block;
+}
+
+/*
+ * my_free(ptr) — return a block to the free pool and COALESCE with neighbors,
+ * within the block's own region.
+ *
+ * After marking the block free, we merge it with any adjacent free block so the
+ * heap doesn't fragment into unusable scraps. Two directions, unequal difficulty:
+ *   - FORWARD (easy): we already hold `block->next`.
+ *   - BACKWARD (needs a walk): a singly-linked list has no `prev` pointer, so we
+ *     scan the block's region, from its first block, to find whoever points at us.
+ *
+ * Key invariant we lean on: each region's list fully partitions THAT region into
+ * physically-contiguous blocks with no gaps, so "adjacent in the list" is the
+ * same as "adjacent in memory". That's why we only test `is_free` and never do
+ * address arithmetic to check adjacency. And because every region's list is
+ * NULL-terminated, neither merge can cross a region boundary — a block at a
+ * region's edge simply has no `next` (forward) or no predecessor (backward) there.
+ */
+void my_free(void* ptr) {
+  /* Recover the header: it sits one header-width before the payload pointer
+   * (the exact mirror of my_malloc's return). */
+  if (!ptr) {
+    return;
+  }
+
+  struct block* block =(struct block*)( (char*) ptr - HEADER_SIZE);
+
+  /* Overflow check BEFORE coalescing: a clobbered rear canary means the caller
+   * overflowed this buffer. `found` is read only for the message; canary_check
+   * makes the decision. Catch it now, while the block still looks as handed out. */
+#ifdef DEBUG_CANARY
+  uint64_t found;
+  memcpy(&found, (char*)block + HEADER_SIZE + block->req_size, CANARY_SIZE);
+  if (canary_check(block)) {
+    fprintf(stderr, "CANARY CORRUPTED: buffer overflow past %p (req_size %zu): "
+            "expected %016llx, found %016llx\n", ptr, block->req_size, 
+            (unsigned long long) CANARY, (unsigned long long) found);
+    abort();
+  }
+#endif
+
+  block->is_free = 1;
+  struct block* final = block;
+  /* FORWARD merge: if the physically-next block is also free, absorb it — grow
+   * by its total size and unlink it by skipping over it in the list. */
+  if (block->next) {
+    if (block->next->is_free) {
+      fl_remove(block->next);
+      block->size += block->next->size;
+      block->next = block->next->next;
+      set_footer(block);
+    }
+  }
+
+  /* Find the region that physically contains this block, by range-checking the
+   * pointer against each region's [base, base + size). The backward walk below
+   * must start from THIS region's first block, not a single global head. */
+  struct region* curr_region = regions;
+  struct region* prev_region = NULL;
+  while (curr_region) {
+    if ((char*)curr_region <= (char*)ptr &&
+            (char*)ptr < (char*)curr_region + curr_region->size) {
+      break;
+    }
+    prev_region = curr_region;
+    curr_region = curr_region->next;
+  }
+  /* No region owns this pointer — a foreign or already-freed pointer. Nothing
+   * safe to do here, so bail out. */
+  if (!curr_region) {
+    return;
+  }
+
+  /* ---- BACKWARD merge, via KNUTH BOUNDARY TAGS ----
+   *
+   * A singly-linked list has no `prev` pointer, so finding the block physically
+   * before us used to mean walking the region from its first block until we hit
+   * whoever pointed at us — O(blocks in region), paid on EVERY free. (That
+   * superseded version is kept commented out just below, for the record.)
+   *
+   * Boundary tags replace the walk with two reads. Every block stores a copy of
+   * its own size in a FOOTER at its very end (see set_footer), so the 8 bytes
+   * immediately before OUR header are, by construction, our predecessor's footer:
+   *
+   *     ... [ prev block ............ | prev's FOOTER ][ block ...
+   *                                    ^                ^
+   *                          block - FOOTER_SIZE        block
+   *
+   * Read that footer to learn prev's total size, subtract it from our own
+   * address, and you land exactly on prev's header — O(1), no traversal:
+   *
+   *     prev = (char*)block - *(size_t*)((char*)block - FOOTER_SIZE);
+   *
+   * This is only sound because a region's blocks physically partition it with no
+   * gaps, so "the bytes just before me" always belong to my predecessor. It's
+   * also why every size assignment must call set_footer immediately: a stale
+   * footer here yields a wrong size, a wild `prev` pointer, and silent heap
+   * corruption. (check_heap's footer==size invariant is the tripwire for that.)
+   *
+   * THE GUARD below is essential: if `block` is the region's FIRST block there is
+   * no predecessor — the bytes before it are the `struct region` header, not a
+   * footer — so reading there would produce garbage. Hence the explicit test.
+   *
+   * The `curr->next == block` condition is a cheap cross-check between the two
+   * structures: with correct footers the physical predecessor's `next` must point
+   * at us, so a mismatch means something is inconsistent and we skip the merge
+   * (failing closed) rather than trusting a suspect pointer. */
+  
+  /*struct block* curr = (struct block*)((char*)curr_region + REGION_HEADER_SIZE);
+
+  while (curr->next && curr->next != block) {
+    curr = curr->next;
+  }*/
+
+  if (block != (struct block*)((char*)curr_region + REGION_HEADER_SIZE)) {
+
+    size_t prev_size = *(size_t*)((char*)block - FOOTER_SIZE);
+    struct block* curr = (struct block*)((char*)block - prev_size); 
+
+    if (curr->is_free && curr->next == block) {
+      /* Predecessor is free: it absorbs `block` (plus whatever `block` already
+      * swallowed forward, so free->current->free collapses in one pass). Remove
+      * it from its free list BEFORE resizing — fl_remove finds the bucket by
+      * size — then re-list happens once, on `final`, at the end. */
+      fl_remove(curr);
+      curr->size += block->size;
+      set_footer(curr);
+      curr->next = block->next;
+      final = curr;
+    }
+  }
+  /* ---- REGION RECLAMATION vs FREE-LIST INSERT ----
+   * `final` is the one free block this operation leaves behind. If it spans the
+   * whole region (fully_free) and this isn't the last region, hand the region
+   * back to the OS with munmap -- and do NOT list `final`, it's about to be
+   * unmapped. Otherwise `final` stays live and must go into its size-class list.
+   *
+   * Keep-one policy: never reclaim the sole remaining region -- avoids
+   * mmap/munmap thrash and keeps `regions` non-empty (the tests rely on it). */
+  int sole_region = (prev_region == NULL && curr_region->next == NULL);
+  int fully_free  = (final->size + REGION_HEADER_SIZE == curr_region->size
+                     && final->next == NULL);
+
+  if (fully_free && !sole_region) {
+    /* splice curr_region out of the chain (head vs interior), then unmap it */
+    if (prev_region) {
+      prev_region->next = curr_region->next;
+    } else {
+      regions = curr_region->next;
+    }
+    assert(munmap(curr_region, curr_region->size) == 0);
+  } else {
+    fl_insert(final);
+  }
+
+}
+
+/*
+ * set_footer(b) — write b's own size into its boundary tag (footer), the last
+ * FOOTER_SIZE bytes of the block.
+ *
+ *   [ header | payload / canary / slack | FOOTER ]
+ *   ^b                                   ^b + b->size - FOOTER_SIZE
+ *   |<─────────────── b->size ──────────────────>|
+ *
+ * The footer is a COPY of b->size, not an addition to it — b->size already spans
+ * the whole block, footer included. It exists so the NEXT block can find *us* in
+ * O(1): the bytes immediately before any block's header are its predecessor's
+ * footer, so `prev = (char*)block - <that footer>` lands on our header. That's
+ * what replaced my_free's O(n) predecessor walk.
+ *
+ * Takes a `struct block *` (not a payload pointer) because both things it needs
+ * — the block's start address and its total size — live in the header, and every
+ * caller is internal code already holding one.
+ *
+ * THE RULE: call this immediately after EVERY assignment to a block's size —
+ * new_region's initial block, both blocks in my_malloc's split, and both merges
+ * in my_free. A stale footer means the next backward-coalesce reads a wrong size,
+ * computes a wild `prev` pointer, and corrupts the heap. check_heap's
+ * footer == size invariant is the tripwire that catches a missed call.
+ *
+ * memcpy (rather than a cast-store) keeps this uniform with the canary write and
+ * immune to alignment complaints, though in practice the address is 8-aligned
+ * since block sizes are multiples of 16.
+ */
+void set_footer(struct block *b) {
+  size_t block_size = b->size;
+  memcpy((char*)b + b->size - FOOTER_SIZE, &block_size, FOOTER_SIZE);
+}
+
+
+/*
+ * canary_check(block) — read the block's rear canary and compare it to CANARY.
+ * Returns 0 if intact, -1 if it was overwritten (an overflow past the caller's
+ * req_size bytes). Uses memcpy because payload+req_size is almost never
+ * 8-aligned, so a direct uint64_t load there would be undefined behavior.
+ */
+
+#ifdef DEBUG_CANARY
+int canary_check(struct block* block) {
+  uint64_t seen;
+  memcpy(&seen, (char*)block + HEADER_SIZE + block->req_size, CANARY_SIZE);
+  return seen == CANARY ? 0 : -1;
+}
+#endif
+
+
+/*
+ * dump_list() — print every block across every region, for eyeballing the heap.
+ * Outer loop walks the regions chain; inner loop walks each region's own
+ * NULL-terminated block list from its first block.
+ */
+void dump_list(void) {
+  printf("\n start of new list \n");
+  for (struct region* r = regions; r != NULL; r = r->next) {
+    printf("== region %p, size %zu ==\n", (void*)r, r->size);
+    struct block* curr = (struct block*)((char*)r + REGION_HEADER_SIZE);
+    while (curr) {
+      printf("total block size %zu", curr->size);
+      printf(" %s\n", curr->is_free ? "free" : "used");
+      printf("memory pointer address: %p\n", (void*)curr);
+      curr = curr->next;
+    }
+  }
+  printf("\n end of new list\n");
+}
+
+/*
+ * report_leaks() — Stage 12: report every allocation still outstanding, and
+ * return how many there are.
+ *
+ * The key insight is that this needs NO separate tracking table and costs
+ * nothing until called: the allocator already knows what's live. Every block
+ * carries is_free, and every block sits in some region's physical chain — so a
+ * leak check is just the same nested walk as check_heap/dump_list (outer over
+ * `regions`, inner from region + REGION_HEADER_SIZE following ->next), reporting
+ * each block with is_free == 0 instead of asserting invariants. The is_free bit
+ * IS the liveness record.
+ *
+ * "Still allocated" only *means* "leaked" when you call this at exit (or at the
+ * end of a test) — nobody is going to free them at that point. Mid-program it
+ * simply lists what's currently live.
+ *
+ * Each report prints three fields: the size, the payload address (which object,
+ * in the heap), and — under DEBUG_LEAK — the alloc_site (which line of code, in
+ * the text segment). Everything goes to stderr, deliberately: stdout is
+ * block-buffered when redirected, so mixing streams can print the summary BEFORE
+ * the lines it summarizes.
+ *
+ * Returns the COUNT of leaked blocks, which is what makes it testable:
+ *   assert(report_leaks() == 0);   clean run
+ *   assert(report_leaks() == 2);   deliberate-leak test
+ * The printed report is for a human; the return value is for your asserts.
+ */
+size_t report_leaks(void) {
+  struct region* curr_region = regions;
+  size_t num_leaks = 0;
+  size_t total_bytes = 0;
+  
+  while (curr_region) {
+    struct block* curr_block = (struct block*)((char*)curr_region + REGION_HEADER_SIZE);
+    while (curr_block) {
+      if (!curr_block->is_free) {
+        num_leaks++;
+#ifdef DEBUG_CANARY
+        size_t sz = curr_block->req_size;
+        total_bytes += sz;
+#else
+        size_t sz = curr_block->size - HEADER_SIZE;
+        total_bytes += curr_block->size - HEADER_SIZE;
+#endif
+
+        void* payload_address = (void*)((char*)curr_block + HEADER_SIZE);
+#ifdef DEBUG_LEAK
+        void* alloc_site = curr_block->alloc_site;
+#endif
+        fprintf(stderr, "Leaked block size %zu\n", sz);
+        fprintf(stderr, "Leaked block payload address %p\n", payload_address);
+#ifdef DEBUG_LEAK
+        fprintf(stderr, "Leaked allocation site %p\n", alloc_site);
+#endif
+      
+      }
+      curr_block = curr_block->next;
+    }
+    curr_region = curr_region->next;
+  }
+  fprintf(stderr, "%zu blocks leaked, %zu bytes_total\n", num_leaks, total_bytes);
+  return num_leaks;
+}
+
+
+
+/*
+ * check_heap() — assert the free list's structural invariants. This is the
+ * stress test's "internal" oracle, called after every operation.
+ *
+ * Outer loop over regions; each region is checked as its own contiguous
+ * mini-heap. Within a region the check is ONE linear walk carrying three pieces
+ * of state:
+ *   expected   — the list node (follows ->next)
+ *   curr       — where the next block SHOULD physically start (advances by size)
+ *   total/prev_free — running size sum, and the previous block's free flag
+ *
+ * The workhorse is the single equality `expected == curr`: because a region's
+ * blocks fully partition it, that proves THREE invariants at once — no gaps, no
+ * overlaps, and list-order == memory-order. prev_free RESETS per region (a block
+ * ending one region isn't physically adjacent to one starting the next), and the
+ * total is checked per region against `region->size - REGION_HEADER_SIZE`.
+ *
+ * Returns 0 if healthy, -1 on the first broken invariant (so call sites read
+ * naturally as `assert(check_heap() == 0)`).
+ */
+int check_heap(void) {
+  struct region* curr_region = regions;
+  while (curr_region) {
+    struct block* expected =(struct block*)((char*)curr_region+REGION_HEADER_SIZE);
+    char* curr = (char*)expected;
+    size_t total = 0;
+    int prev_free = 0;
+    while (expected) {   
+    /* The workhorse: node must sit exactly where the running address predicts.
+     * Catches gaps, overlaps, and list/memory-order mismatches in one test. */
+      if (expected != (struct block*) curr) {
+        return -1;
+      }
+    /* Coalescing invariant: two physically-adjacent free blocks should never
+     * survive a free() — they must have merged. */
+      if (prev_free && expected->is_free) {
+        return -1;
+      }
+    /* Every block size is a clean multiple of 16 (alignment sanity). */
+      if (expected->size % 16 != 0) {
+        return -1;
+      }
+
+      size_t foot;
+      memcpy(&foot, (char*)expected + expected->size - FOOTER_SIZE, FOOTER_SIZE);
+      if (foot != expected->size) {
+        return -1;
+      }
+
+      expected = ((struct block*)curr)->next;
+      total += ((struct block*) curr)->size;
+      prev_free = ((struct block*)curr)->is_free;    
+      curr = curr + ((struct block*) curr)->size;
+
+  }
+  if (total+REGION_HEADER_SIZE != curr_region->size) {
+    return -1;
+  }
+  curr_region = curr_region->next;
+}
+
+  return 0;
+  
+}
+
+
+size_t size_class(size_t n) {
+  size_t power = 0;
+  while (n) {
+    power++;
+    n>>=1;
+  }
+
+  if (power >= NUM_CLASSES) {
+    return NUM_CLASSES - 1;
+  }
+
+  return power;
+}
